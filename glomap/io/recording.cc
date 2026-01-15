@@ -1,6 +1,7 @@
 #include "recording.h"
 #include <colmap/util/misc.h>
-// #include <colmap/
+#include <filesystem>
+#include <cstdlib>
 
 namespace glomap {
 
@@ -9,15 +10,25 @@ uint32_t algorithm_step = 0;
 std::string image_path_global = "";
 
 void init_recording() {
-  rr_rec.spawn().exit_on_failure();
+  // Check for RERUN_CONNECT environment variable to connect to remote viewer
+  // Format: "host:port" (e.g., "host.docker.internal:9876" or "192.168.1.100:9876")
+  // Default rerun port is 9876
+  const char* rerun_connect = std::getenv("RERUN_CONNECT");
+
+  if (rerun_connect != nullptr && std::strlen(rerun_connect) > 0) {
+    LOG(INFO) << "Connecting to remote Rerun viewer at: " << rerun_connect;
+    rr_rec.connect_grpc(rerun_connect).exit_on_failure();
+  } else {
+    // Spawn local viewer
+    rr_rec.spawn().exit_on_failure();
+  }
   rr_rec.set_time_sequence("step", algorithm_step);
 }
 
 void log_bitmap(rerun::RecordingStream &rec, std::string_view entity_path,  colmap::Bitmap& bitmap) {
-  size_t width = bitmap.Width();
-  size_t height = bitmap.Height();
+  uint32_t width = static_cast<uint32_t>(bitmap.Width());
+  uint32_t height = static_cast<uint32_t>(bitmap.Height());
   size_t nchannels = bitmap.Channels();
-  std::vector<size_t> shape = {height, width, nchannels};
   auto buffer = bitmap.ConvertToRowMajorArray();
   LOG(INFO) << buffer.size();
   LOG(INFO) << entity_path;
@@ -25,8 +36,12 @@ void log_bitmap(rerun::RecordingStream &rec, std::string_view entity_path,  colm
     for (size_t i = 0; i < buffer.size(); i+=3) {
       std::swap(buffer[i], buffer[i+2]);
     }
+    rec.log(entity_path, rerun::Image::from_rgb24(buffer, {width, height}));
+  } else if (nchannels == 4) {
+    rec.log(entity_path, rerun::Image::from_rgba32(buffer, {width, height}));
+  } else if (nchannels == 1) {
+    rec.log(entity_path, rerun::Image::from_grayscale8(buffer, {width, height}));
   }
-  rec.log(entity_path, rerun::Image(shape, std::move(buffer)));
 }
 
 std::unordered_map<image_t, std::vector<track_t>> get_observation_to_point_map(
@@ -38,7 +53,7 @@ std::unordered_map<image_t, std::vector<track_t>> get_observation_to_point_map(
   if (tracks.size()) {
     // Initialize every point to corresponds to invalid point
     for (auto& [image_id, image] : images) {
-      if (!image.is_registered)
+      if (!image.IsRegistered())
         continue;
       image_to_point3D[image_id] =
           std::vector<track_t>(image.features.size(), -1);
@@ -68,23 +83,22 @@ void log_reconstruction(
   std::vector<rerun::Position3D> points;
   std::vector<rerun::Color> colors;
 
-  
+
   for (auto &[_, image] : images) {
+    if (!image.IsRegistered()) continue;  // Skip images without valid poses
+
     auto camera = cameras.at(image.camera_id);
-    Eigen::Vector3f translation = image.cam_from_world.translation.cast<float>();
-    Eigen::Matrix3f rotation = image.cam_from_world.rotation.toRotationMatrix().cast<float>();
-    rec.log("images/" + image.file_name, rerun::Transform3D(
-      rerun::datatypes::TranslationAndMat3x3(
-          rerun::Vec3D(translation.data()),
-          rerun::Mat3x3(rotation.data()),
-          true
-      )
-    ));
+    Eigen::Vector3f translation = image.CamFromWorld().translation.cast<float>();
+    Eigen::Matrix3f rotation = image.CamFromWorld().rotation.toRotationMatrix().cast<float>();
+    rec.log("images/" + image.file_name, rerun::Transform3D()
+      .with_translation(rerun::Vec3D(translation.data()))
+      .with_mat3x3(rerun::Mat3x3(rotation.data()))
+    );
     rec.log_static("images/" + image.file_name, rerun::ViewCoordinates::RDF);
     Eigen::Matrix3Xf K = camera.GetK().cast<float>();
 
     rec.log(
-      "images/" + image.file_name, 
+      "images/" + image.file_name,
       rerun::Pinhole(rerun::components::PinholeProjection(rerun::datatypes::Mat3x3(K.data())))
         .with_resolution(int(camera.width), int(camera.height))
     );
@@ -94,7 +108,7 @@ void log_reconstruction(
 
     // Should actually be `track.observations.size() < options_.min_num_view_per_track`.
     if (track.observations.size() < 3) continue;
-    
+
     auto xyz = track.xyz;
     points.emplace_back(xyz.x(), xyz.y(), xyz.z());
     colors.emplace_back(track.color[0], track.color[1], track.color[2]);
@@ -105,9 +119,9 @@ void log_reconstruction(
 
 void log_images(rerun::RecordingStream &rec, const std::unordered_map<camera_t, Image>& images, const std::string image_path) {
   for (auto &[id, image] : images) {
-    std::string path = colmap::JoinPaths(image_path, image.file_name);
+    std::filesystem::path full_path = std::filesystem::path(image_path) / image.file_name;
     colmap::Bitmap bitmap;
-    if (!bitmap.Read(path)) {
+    if (!bitmap.Read(full_path.string())) {
       LOG(ERROR) << "Failed to read image path";
     }
     std::string entity_path = "images/";

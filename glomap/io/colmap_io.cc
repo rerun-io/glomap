@@ -1,12 +1,16 @@
 #include "glomap/io/colmap_io.h"
-#include <glomap/io/recording.h>
+#include "glomap/io/recording.h"
+
+#include <colmap/util/file.h>
 #include <colmap/util/misc.h>
 
 namespace glomap {
 
 void WriteGlomapReconstruction(
     const std::string& reconstruction_path,
+    const std::unordered_map<rig_t, Rig>& rigs,
     const std::unordered_map<camera_t, Camera>& cameras,
+    const std::unordered_map<frame_t, Frame>& frames,
     const std::unordered_map<image_t, Image>& images,
     const std::unordered_map<track_t, Track>& tracks,
     const std::string output_format,
@@ -14,15 +18,15 @@ void WriteGlomapReconstruction(
   // Check whether reconstruction pruning is applied.
   // If so, export seperate reconstruction
   int largest_component_num = -1;
-  for (const auto& [image_id, image] : images) {
-    if (image.cluster_id > largest_component_num)
-      largest_component_num = image.cluster_id;
+  for (const auto& [frame_id, frame] : frames) {
+    if (frame.cluster_id > largest_component_num)
+      largest_component_num = frame.cluster_id;
   }
   // If it is not seperated into several clusters, then output them as whole
   if (largest_component_num == -1) {
     colmap::Reconstruction reconstruction;
-    
-    ConvertGlomapToColmap(cameras, images, tracks, reconstruction);
+    ConvertGlomapToColmap(
+        rigs, cameras, frames, images, tracks, reconstruction);
     // Read in colors
     if (image_path != "") {
       LOG(INFO) << "Extracting colors ...";
@@ -30,10 +34,12 @@ void WriteGlomapReconstruction(
     }
 
     // Convert back to GLOMAP so that we can log the reconstruction with color.
+    std::unordered_map<rig_t, Rig> rigs_copy;
     std::unordered_map<camera_t, Camera> cameras_copy;
+    std::unordered_map<frame_t, Frame> frames_copy;
     std::unordered_map<image_t, Image> images_copy;
     std::unordered_map<track_t, Track> tracks_copy;
-    ConvertColmapToGlomap(reconstruction, cameras_copy, images_copy, tracks_copy);
+    ConvertColmapToGlomap(reconstruction, rigs_copy, cameras_copy, frames_copy, images_copy, tracks_copy);
     rr_rec.set_time_sequence("step", algorithm_step++);
     rr_rec.log("status", rerun::TextLog("Converted to Colmap and extracted colors"));
     log_reconstruction(rr_rec, cameras_copy, images_copy, tracks_copy);
@@ -51,7 +57,8 @@ void WriteGlomapReconstruction(
       std::cout << "\r Exporting reconstruction " << comp + 1 << " / "
                 << largest_component_num + 1 << std::flush;
       colmap::Reconstruction reconstruction;
-      ConvertGlomapToColmap(cameras, images, tracks, reconstruction, comp);
+      ConvertGlomapToColmap(
+          rigs, cameras, frames, images, tracks, reconstruction, comp);
       // Read in colors
       if (image_path != "") {
         reconstruction.ExtractColorsForAllImages(image_path);
